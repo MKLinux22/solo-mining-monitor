@@ -1,0 +1,2 @@
+# Optional - only needed to load settings from a .env file when not using systemd's EnvironmentFile=
+python-dotenv>=1.0

@@ -1,0 +1,16 @@
+[Unit]
+Description=Solo mining hashrate/worker watchdog (ckpool / Bassin)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=miner
+WorkingDirectory=/opt/solo-mining-monitor
+EnvironmentFile=/opt/solo-mining-monitor/.env
+ExecStart=/usr/bin/python3 /opt/solo-mining-monitor/solo_mining_monitor.py --loop
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

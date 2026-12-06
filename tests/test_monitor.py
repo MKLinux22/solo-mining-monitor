@@ -1,0 +1,53 @@
+import importlib
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+@pytest.fixture()
+def mon(monkeypatch, tmp_path):
+    monkeypatch.setenv("POOL_API_BASE", "http://pool.invalid:1234")
+    monkeypatch.setenv("BTC_ADDRESS", "addr")
+    monkeypatch.setenv("DISABLE_TELEGRAM", "1")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "test.db"))
+    import solo_mining_monitor as m
+    m = importlib.reload(m)
+    sent = []
+    monkeypatch.setattr(m, "send_telegram", lambda msg: sent.append(msg))
+    m.sent = sent
+    return m
+
+
+def test_parse_hashrate(mon):
+    assert mon.parse_ckpool_hashrate("1.72T") == pytest.approx(1.72e12)
+    assert mon.parse_ckpool_hashrate("838G") == pytest.approx(838e9)
+    assert mon.parse_ckpool_hashrate("0") == 0
+    assert mon.parse_ckpool_hashrate(None) == 0
+    assert mon.human_hashrate(1.72e12) == "1.72 TH/s"
+
+
+def test_parse_pool_status_merges_lines(mon):
+    text = '{"lastupdate": 1, "Users": 1}\n{"hashrate1m": "2T"}\n{"accepted": 5}\n'
+    assert mon.parse_pool_status(text) == {"lastupdate": 1, "Users": 1, "hashrate1m": "2T", "accepted": 5}
+    with pytest.raises(RuntimeError):
+        mon.parse_pool_status('{"a": 1}\n')
+
+
+def test_offline_alert_after_grace_cycles(mon, monkeypatch):
+    import time
+    now = time.time()
+    pool = {"lastupdate": now, "hashrate1m": "1T", "hashrate5m": "1T", "hashrate1hr": "1T"}
+    worker = {"workername": "addr.rig1", "hashrate5m": "1T", "lastshare": now - 10_000}
+    monkeypatch.setattr(mon, "fetch_pool_status", lambda base: pool)
+    monkeypatch.setattr(mon, "fetch_user_status", lambda base, a: {"worker": [worker]})
+    conn = mon.init_db(mon.DB_PATH)
+    mon.run_cycle(conn)
+    assert mon.sent == []                      # first stale cycle: grace period
+    mon.run_cycle(conn)
+    assert any("rig1" in s and "offline" in s for s in mon.sent)
+    worker["lastshare"] = time.time()
+    mon.run_cycle(conn)
+    assert any("back online" in s for s in mon.sent)
