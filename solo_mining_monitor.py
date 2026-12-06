@@ -26,8 +26,10 @@ simple web server:
 History is stored in SQLite; Telegram alerts are sent when:
   - a worker goes offline (lastshare too old OR it disappeared from the
     worker array)
-  - the hashrate of ONE worker drops relative to its own historical average
-    (per worker, because different miners have different nominal hashrates)
+  - the hashrate of ONE worker drops relative to its own baseline (median of
+    its recent history, per worker, because different miners have different
+    nominal hashrates). The baseline is frozen while the alert is active, so a
+    long outage does not turn into a false "back to normal".
   - pool.status is no longer updated (lastupdate too old -> ckpool itself may
     have crashed even though the web server still answers)
   - the pool web server is unreachable (after retries)
@@ -63,7 +65,10 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 WORKER_HASHRATE_FIELD = os.environ.get("WORKER_HASHRATE_FIELD", "hashrate5m")
 WORKER_DROP_PCT = float(os.environ.get("WORKER_DROP_PCT", "30"))
-WORKER_AVG_WINDOW = int(os.environ.get("WORKER_AVG_WINDOW", "12"))
+# Baseline = median of the last N samples (72 x 5 min = 6 h). Replaces the old
+# 1-hour rolling average (WORKER_AVG_WINDOW), which followed a longer outage down
+# and then reported "back to normal" while the worker was still at a few percent.
+WORKER_BASELINE_WINDOW = int(os.environ.get("WORKER_BASELINE_WINDOW", "72"))
 MIN_AVG_SAMPLES = int(os.environ.get("MIN_AVG_SAMPLES", "3"))
 OFFLINE_STALE_SECONDS = int(os.environ.get("OFFLINE_STALE_SECONDS", "600"))
 OFFLINE_GRACE_CYCLES = int(os.environ.get("OFFLINE_GRACE_CYCLES", "2"))
@@ -239,7 +244,10 @@ def set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.commit()
 
 
-def get_worker_rolling_avg(conn: sqlite3.Connection, worker_name: str, window: int) -> tuple:
+def get_worker_baseline(conn: sqlite3.Connection, worker_name: str, window: int) -> tuple:
+    """Median of the last `window` samples - robust against single outliers and
+    against an outage as long as it covers less than half of the window.
+    Returns (median, sample count)."""
     rows = conn.execute(
         "SELECT hashrate_hs FROM worker_stats WHERE worker_name = ? "
         "ORDER BY ts DESC LIMIT ?",
@@ -247,8 +255,11 @@ def get_worker_rolling_avg(conn: sqlite3.Connection, worker_name: str, window: i
     ).fetchall()
     if not rows:
         return 0.0, 0
-    values = [r[0] for r in rows]
-    return sum(values) / len(values), len(values)
+    values = sorted(r[0] for r in rows)
+    n = len(values)
+    mid = n // 2
+    median = values[mid] if n % 2 else (values[mid - 1] + values[mid]) / 2
+    return median, n
 
 
 def get_known_workers(conn: sqlite3.Connection, lookback_hours: int) -> set:
@@ -397,7 +408,7 @@ def run_cycle(conn: sqlite3.Connection) -> None:
         lastshare = safe_float(w.get("lastshare", 0))
         age_sec = (now_epoch - lastshare) if lastshare > 0 else None
 
-        avg_hs, samples = get_worker_rolling_avg(conn, name, WORKER_AVG_WINDOW)
+        avg_hs, samples = get_worker_baseline(conn, name, WORKER_BASELINE_WINDOW)
 
         conn.execute(
             "INSERT INTO worker_stats VALUES (?, ?, ?, ?, ?)",
@@ -406,7 +417,7 @@ def run_cycle(conn: sqlite3.Connection) -> None:
 
         age_str = f"lastshare {int(age_sec)}s ago" if age_sec is not None else "lastshare unknown"
         log(f"Worker '{name}': {human_hashrate(hashrate)} ({WORKER_HASHRATE_FIELD})"
-            + (f" (avg of last {samples}: {human_hashrate(avg_hs)})" if samples else " (no history yet)")
+            + (f" (baseline, median of {samples}: {human_hashrate(avg_hs)})" if samples else " (no history yet)")
             + f" | bestever={bestever:,.0f} | {age_str}")
 
         # --- Offline detection via lastshare age ---
@@ -418,25 +429,35 @@ def run_cycle(conn: sqlite3.Connection) -> None:
         if not is_stale and not already_offline:
             active_count += 1
 
-        # --- Per-worker hashrate drop relative to its own average ---
+        # --- Per-worker hashrate drop relative to its own baseline ---
+        # The baseline is frozen when the alert fires (state `baseline:<name>`);
+        # "back to normal" only when the hashrate is fine against THAT baseline.
         if not is_stale and not already_offline:
             below_key = f"below_avg:{name}"
+            base_key = f"baseline:{name}"
             was_below = get_state(conn, below_key) == "1"
-            if samples >= MIN_AVG_SAMPLES and avg_hs > 0:
-                drop_pct = (1 - hashrate / avg_hs) * 100
+            frozen = safe_float(get_state(conn, base_key, "0"))
+            base_hs = frozen if (was_below and frozen > 0) else avg_hs
+            if base_hs > 0 and (was_below or samples >= MIN_AVG_SAMPLES):
+                drop_pct = (1 - hashrate / base_hs) * 100
                 if drop_pct >= WORKER_DROP_PCT:
                     if not was_below:
                         send_telegram(
                             f"⚠️ *Hashrate drop on worker `{name}`*\n"
                             f"Current: {human_hashrate(hashrate)}\n"
-                            f"Avg (last {samples}): {human_hashrate(avg_hs)}\n"
+                            f"Baseline (median of {samples}): {human_hashrate(base_hs)}\n"
                             f"Drop: {drop_pct:.0f}%"
                         )
                         set_state(conn, below_key, "1")
+                        set_state(conn, base_key, repr(base_hs))
                 else:
                     if was_below:
-                        send_telegram(f"✅ *Worker `{name}` back to normal*: {human_hashrate(hashrate)}")
+                        send_telegram(
+                            f"✅ *Worker `{name}` back to normal*: {human_hashrate(hashrate)} "
+                            f"(baseline {human_hashrate(base_hs)})"
+                        )
                     set_state(conn, below_key, "0")
+                    set_state(conn, base_key, "0")
 
     conn.commit()
 

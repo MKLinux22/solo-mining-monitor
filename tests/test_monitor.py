@@ -51,3 +51,45 @@ def test_offline_alert_after_grace_cycles(mon, monkeypatch):
     worker["lastshare"] = time.time()
     mon.run_cycle(conn)
     assert any("back online" in s for s in mon.sent)
+
+
+def _run(mon, monkeypatch, rates_g):
+    """Runs one cycle per value (worker hashrate5m in GH/s), returns messages."""
+    import time
+    conn = mon.init_db(mon.DB_PATH)
+    for g in rates_g:
+        now = time.time()
+        pool = {"lastupdate": now, "hashrate1m": "1T", "hashrate5m": "1T", "hashrate1hr": "1T"}
+        worker = {"workername": "addr.nano", "hashrate5m": f"{g}G", "lastshare": now - 30}
+        monkeypatch.setattr(mon, "fetch_pool_status", lambda base, p=pool: p)
+        monkeypatch.setattr(mon, "fetch_user_status", lambda base, a, w=worker: {"worker": [w]})
+        mon.run_cycle(conn)
+    return mon.sent
+
+
+def test_long_outage_no_false_recovery(mon, monkeypatch):
+    # 6 h normal, then 6 h at a few percent (hung miner still sending shares), then fixed.
+    # The old 1-hour average followed the outage down and flapped drop/normal.
+    sent = _run(mon, monkeypatch, [3200] * 72 + [300, 150, 250, 130, 200, 170] * 12 + [3100] * 3)
+    drops = [s for s in sent if "drop" in s]
+    normals = [s for s in sent if "back to normal" in s]
+    assert len(drops) == 1 and "3.20 TH/s" in drops[0]       # frozen baseline in the alert
+    assert len(normals) == 1 and "3.10 TH/s" in normals[0]   # only after the real recovery
+
+
+def test_recovery_needs_frozen_baseline(mon, monkeypatch):
+    sent = _run(mon, monkeypatch, [3200] * 20 + [1000] * 30 + [2000])  # 2000 = -37 % vs. 3200
+    assert sum("drop" in s for s in sent) == 1 and not any("back to normal" in s for s in sent)
+
+
+def test_single_outlier_does_not_move_baseline(mon, monkeypatch):
+    sent = _run(mon, monkeypatch, [3200] * 20 + [50] + [3200] * 5 + [2100])  # -34 % vs. median
+    assert sum("drop" in s for s in sent) == 2 and sum("back to normal" in s for s in sent) == 1
+
+
+def test_baseline_is_median(mon, tmp_path):
+    conn = mon.init_db(mon.DB_PATH)
+    for i, v in enumerate([1, 100, 2, 3, 1000]):
+        conn.execute("INSERT INTO worker_stats VALUES (?, 'w', ?, 0, 0)", (f"2026-01-01T00:0{i}", v))
+    assert mon.get_worker_baseline(conn, "w", 72) == (3, 5)
+    assert mon.get_worker_baseline(conn, "w", 4)[0] == (3 + 100) / 2   # newest 4: 1000, 3, 2, 100

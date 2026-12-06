@@ -12,8 +12,10 @@ Built for a Raspberry Pi running next to a home node, but it runs anywhere with 
 - **Worker offline detection** – a worker whose last share is too old, or that vanished from
   the pool's worker list, triggers an alert after a configurable grace period; a recovery
   message is sent when it comes back.
-- **Per-worker hashrate drop** – each worker is compared against *its own* rolling average,
-  so a Bitaxe and an S19 on the same address don't distort each other.
+- **Per-worker hashrate drop** – each worker is compared against *its own* baseline (median of
+  the last 6 h), so a Bitaxe and an S19 on the same address don't distort each other. The
+  baseline is frozen while the alert is active, so a long outage doesn't produce a false
+  "back to normal" or a flood of drop/normal messages.
 - **ckpool process health** – detects a frozen `pool.status` (`lastupdate` not moving) even
   while the web server still answers.
 - **Pool unreachable** – HTTP retries with exponential backoff, one alert per outage plus a
@@ -105,8 +107,8 @@ All settings are environment variables (see `.env.example`):
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | – | Telegram credentials |
 | `DISABLE_TELEGRAM` | `0` | `1` = log alerts instead of sending them |
 | `WORKER_HASHRATE_FIELD` | `hashrate5m` | ckpool window used as the current worker hashrate (`hashrate1m`, `hashrate5m`, `hashrate1hr`, …) |
-| `WORKER_DROP_PCT` | `30` | Alert when a worker is this many % below its own average |
-| `WORKER_AVG_WINDOW` | `12` | Number of samples in the rolling average |
+| `WORKER_DROP_PCT` | `30` | Alert when a worker is this many % below its own baseline |
+| `WORKER_BASELINE_WINDOW` | `72` | Samples in the baseline median (72 × 5 min = 6 h); replaces the old `WORKER_AVG_WINDOW` |
 | `MIN_AVG_SAMPLES` | `3` | Samples required before drop alerts are active |
 | `OFFLINE_STALE_SECONDS` | `600` | Last share older than this → worker offline |
 | `OFFLINE_GRACE_CYCLES` | `2` | Consecutive offline cycles before alerting |
